@@ -1,0 +1,25 @@
+[package]
+name = "yupyup"
+version = "0.1.0"
+description = "Bot-free real-time Discord call translator with screen-based speaker detection"
+authors = ["John"]
+edition = "2021"
+
+[lib]
+name = "yupyup_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["macos-private-api"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+base64 = "0.22"
+anyhow = "1"
+thiserror = "2"
+async-trait = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
