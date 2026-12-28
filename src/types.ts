@@ -57,7 +57,9 @@ export interface CaptureStatusEvent {
 export interface AppSettings {
   source_lang: string;
   target_lang: string;
-  provider: "gemini" | "openai" | "local_whisper" | "monitor" | string;
+  provider: "claude" | "gemini" | "openai" | "local_whisper" | "monitor" | string;
+  anthropic_api_key: string;
+  claude_model: string;
   gemini_api_key: string;
   gemini_model: string;
   openai_api_key: string;

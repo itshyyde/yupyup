@@ -36,7 +36,9 @@ const TARGET_LANGS = [
 const DEFAULT_SETTINGS: AppSettings = {
   source_lang: "pt-BR",
   target_lang: "en",
-  provider: "gemini",
+  provider: "claude",
+  anthropic_api_key: "",
+  claude_model: "claude-haiku-4-5-20251001",
   gemini_api_key: "",
   gemini_model: "gemini-2.5-flash",
   openai_api_key: "",
@@ -179,6 +181,7 @@ export default function App() {
   const isLive = status.state === "capturing";
   const isDemo = status.state === "demo";
   const needsKey =
+    (settings.provider === "claude" && !settings.anthropic_api_key.trim()) ||
     (settings.provider === "gemini" && !settings.gemini_api_key.trim()) ||
     (settings.provider === "openai" && !settings.openai_api_key.trim());
 
@@ -302,13 +305,29 @@ export default function App() {
                 persistSettings({ ...settings, provider: e.target.value })
               }
             >
-              <option value="gemini">Gemini 2.5 Flash (Audio → Translation, fastest)</option>
+              <option value="claude">Claude Haiku + Local MLX Whisper (Best PT-BR slang)</option>
               <option value="openai">OpenAI (Whisper + GPT-4o-mini)</option>
-              <option value="local_whisper">Local MLX Whisper (Free, offline)</option>
+              <option value="gemini">Gemini 2.5 Flash (Single-hop Audio)</option>
+              <option value="local_whisper">Local MLX Whisper Only (Free, offline)</option>
               <option value="monitor">Capture Monitor Only (No API)</option>
             </select>
             {savedToast && <span className="saved-pill">Saved</span>}
           </div>
+
+          {settings.provider === "claude" && (
+            <div className="settings-row">
+              <label className="settings-label">Claude Key</label>
+              <input
+                type="password"
+                className="settings-input"
+                placeholder="Paste ANTHROPIC_API_KEY (sk-ant-...)"
+                value={settings.anthropic_api_key}
+                onChange={(e) =>
+                  persistSettings({ ...settings, anthropic_api_key: e.target.value })
+                }
+              />
+            </div>
+          )}
 
           {settings.provider === "gemini" && (
             <div className="settings-row">

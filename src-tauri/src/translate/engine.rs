@@ -217,26 +217,16 @@ impl ConfigurableTranslator {
         ))
     }
 
-    async fn translate_local_whisper(
+    async fn run_local_whisper_stt(
         &self,
         utterance: &Utterance,
         cfg: &AppSettings,
-    ) -> Result<CaptionEvent> {
-        // Check if `mlx_whisper` or `whisper-cli` is available in PATH
-        let has_mlx = tokio::process::Command::new("which")
-            .arg("mlx_whisper")
-            .output()
-            .await
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-
-        if !has_mlx {
-            return Ok(make_setup_caption(
-                utterance,
-                "local_whisper",
-                "Local Whisper not installed yet. Run `pip3 install mlx-whisper` (free on Apple Silicon) or switch to Gemini in Settings (⚙).",
-            ));
-        }
+        task: &str,
+    ) -> Result<Option<String>> {
+        let mlx_bin = resolve_mlx_whisper_bin().await;
+        let Some(bin) = mlx_bin else {
+            return Ok(None);
+        };
 
         let tmp_path = std::env::temp_dir().join(format!("yupyup_chunk_{}.wav", utterance.id));
         let wav = encode_pcm16_wav(&utterance.pcm16, utterance.sample_rate);
@@ -248,10 +238,10 @@ impl ConfigurableTranslator {
             Some(cfg.source_lang.split('-').next().unwrap_or("pt").to_string())
         };
 
-        let mut cmd = tokio::process::Command::new("mlx_whisper");
+        let mut cmd = tokio::process::Command::new(bin);
         cmd.arg(&tmp_path)
             .args(["--model", "mlx-community/whisper-large-v3-turbo"])
-            .args(["--task", if cfg.target_lang == "en" { "translate" } else { "transcribe" }])
+            .args(["--task", task])
             .args(["--output-format", "txt"]);
         if let Some(lang) = iso {
             cmd.args(["--language", &lang]);
@@ -260,20 +250,157 @@ impl ConfigurableTranslator {
         let out = cmd.output().await?;
         let _ = tokio::fs::remove_file(&tmp_path).await;
 
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let line = stdout
             .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('['))
             .last()
+            .or_else(|| stdout.lines().last())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        Ok(Some(line))
+    }
+
+    async fn translate_claude(
+        &self,
+        utterance: &Utterance,
+        cfg: &AppSettings,
+    ) -> Result<CaptionEvent> {
+        if cfg.anthropic_api_key.trim().is_empty() {
+            return Ok(make_setup_caption(
+                utterance,
+                "claude",
+                "Add your Claude (Anthropic) API key in Settings (⚙) to enable live translation.",
+            ));
+        }
+
+        // Step 1: Speech-to-Text via free local mlx_whisper (or OpenAI Whisper if key provided & mlx missing)
+        let original = match self.run_local_whisper_stt(utterance, cfg, "transcribe").await? {
+            Some(text) => text,
+            None if !cfg.openai_api_key.trim().is_empty() => {
+                // Fallback to OpenAI Whisper STT if user hasn't installed mlx-whisper yet
+                let wav = encode_pcm16_wav(&utterance.pcm16, utterance.sample_rate);
+                let file_part = multipart::Part::bytes(wav)
+                    .file_name("chunk.wav")
+                    .mime_str("audio/wav")?;
+                let mut form = multipart::Form::new()
+                    .part("file", file_part)
+                    .text("model", "whisper-1");
+                if cfg.source_lang != "auto" {
+                    let iso = cfg.source_lang.split('-').next().unwrap_or("pt").to_string();
+                    form = form.text("language", iso);
+                }
+                let stt_resp = self
+                    .client
+                    .post("https://api.openai.com/v1/audio/transcriptions")
+                    .bearer_auth(cfg.openai_api_key.trim())
+                    .multipart(form)
+                    .send()
+                    .await?;
+                if !stt_resp.status().is_success() {
+                    let status = stt_resp.status();
+                    let err_text = stt_resp.text().await.unwrap_or_default();
+                    return Err(anyhow!("OpenAI Whisper STT {status}: {err_text}"));
+                }
+                let stt_json: serde_json::Value = stt_resp.json().await?;
+                stt_json["text"].as_str().unwrap_or("").trim().to_string()
+            }
+            None => {
+                return Ok(make_setup_caption(
+                    utterance,
+                    "claude",
+                    "Install free local STT (`uv tool install mlx-whisper`) or add an OpenAI key for Whisper STT + Claude translation.",
+                ));
+            }
+        };
+
+        if original.is_empty() {
+            return Ok(build_caption(utterance, "claude".to_string(), String::new(), None));
+        }
+
+        // Step 2: Translate with Claude Haiku (slang-aware, ultra fast)
+        let src_name = language_display_name(&cfg.source_lang);
+        let dst_name = language_display_name(&cfg.target_lang);
+        let model = if cfg.claude_model.trim().is_empty() {
+            "claude-haiku-4-5-20251001"
+        } else {
+            cfg.claude_model.trim()
+        };
+        let overlap_clause = utterance
+            .attribution
+            .prompt_hint
+            .as_deref()
+            .map(|h| format!(" {h}"))
+            .unwrap_or_default();
+
+        let body = json!({
+            "model": model,
+            "max_tokens": 256,
+            "temperature": 0.2,
+            "system": format!(
+                "You translate live Discord voice chat from {src_name} into natural, casual {dst_name}. \
+                 Preserve Brazilian slang, humor, and gaming banter. Output ONLY the translated text with no quotes or preamble.{overlap_clause}"
+            ),
+            "messages": [
+                { "role": "user", "content": original }
+            ]
+        });
+
+        let resp = self
+            .client
+            .post("https://api.anthropic.com/v1/messages")
+            .header("x-api-key", cfg.anthropic_api_key.trim())
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Claude API {status}: {err_text}"));
+        }
+
+        let parsed: serde_json::Value = resp.json().await?;
+        let translated = parsed["content"][0]["text"]
+            .as_str()
             .unwrap_or("")
             .trim()
             .to_string();
 
         Ok(build_caption(
             utterance,
-            "local:mlx-whisper".to_string(),
-            line,
-            None,
+            format!("claude:{model}"),
+            translated,
+            Some(original),
         ))
+    }
+
+    async fn translate_local_whisper(
+        &self,
+        utterance: &Utterance,
+        cfg: &AppSettings,
+    ) -> Result<CaptionEvent> {
+        let task = if cfg.target_lang == "en" {
+            "translate"
+        } else {
+            "transcribe"
+        };
+        match self.run_local_whisper_stt(utterance, cfg, task).await? {
+            Some(line) => Ok(build_caption(
+                utterance,
+                "local:mlx-whisper".to_string(),
+                line,
+                None,
+            )),
+            None => Ok(make_setup_caption(
+                utterance,
+                "local_whisper",
+                "Local Whisper not installed yet. Run `uv tool install mlx-whisper` (free on Apple Silicon) or switch to OpenAI/Gemini in Settings (⚙).",
+            )),
+        }
     }
 }
 
@@ -286,6 +413,7 @@ impl TranslationBackend for ConfigurableTranslator {
     async fn translate(&self, utterance: &Utterance) -> Result<CaptionEvent> {
         let cfg = self.settings.read().await.clone();
         match cfg.provider.as_str() {
+            "claude" => self.translate_claude(utterance, &cfg).await,
             "gemini" => self.translate_gemini(utterance, &cfg).await,
             "openai" => self.translate_openai(utterance, &cfg).await,
             "local_whisper" => self.translate_local_whisper(utterance, &cfg).await,
@@ -316,6 +444,31 @@ fn build_caption(
         backend,
         is_demo: false,
     }
+}
+
+async fn resolve_mlx_whisper_bin() -> Option<String> {
+    if tokio::process::Command::new("which")
+        .arg("mlx_whisper")
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return Some("mlx_whisper".to_string());
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let candidates = [
+            format!("{home}/.local/bin/mlx_whisper"),
+            format!("{home}/.pyenv/shims/mlx_whisper"),
+            "/opt/homebrew/bin/mlx_whisper".to_string(),
+        ];
+        for c in candidates {
+            if std::path::Path::new(&c).exists() {
+                return Some(c);
+            }
+        }
+    }
+    None
 }
 
 fn make_setup_caption(utterance: &Utterance, backend: &str, msg: &str) -> CaptionEvent {
