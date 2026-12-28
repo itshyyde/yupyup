@@ -238,9 +238,12 @@ impl ConfigurableTranslator {
             return Ok(None);
         };
 
-        let tmp_path = std::env::temp_dir().join(format!("yupyup_chunk_{}.wav", utterance.id));
+        let tmp_dir = std::env::temp_dir();
+        let stem = format!("yupyup_chunk_{}", utterance.id);
+        let tmp_wav = tmp_dir.join(format!("{stem}.wav"));
+        let tmp_txt = tmp_dir.join(format!("{stem}.txt"));
         let wav = encode_pcm16_wav(&utterance.pcm16, utterance.sample_rate);
-        tokio::fs::write(&tmp_path, wav).await?;
+        tokio::fs::write(&tmp_wav, wav).await?;
 
         let iso = if cfg.source_lang == "auto" {
             None
@@ -249,28 +252,35 @@ impl ConfigurableTranslator {
         };
 
         let mut cmd = tokio::process::Command::new(bin);
-        cmd.arg(&tmp_path)
+        cmd.arg(&tmp_wav)
             .args(["--model", "mlx-community/whisper-large-v3-turbo"])
             .args(["--task", task])
-            .args(["--output-format", "txt"]);
+            .args(["--output-dir", tmp_dir.to_string_lossy().as_ref()])
+            .args(["--output-name", &stem])
+            .args(["--output-format", "txt"])
+            .args(["--verbose", "False"]);
         if let Some(lang) = iso {
             cmd.args(["--language", &lang]);
         }
 
         let out = cmd.output().await?;
-        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = tokio::fs::remove_file(&tmp_wav).await;
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let line = stdout
-            .lines()
-            .filter(|l| !l.trim().is_empty() && !l.starts_with('['))
-            .last()
-            .or_else(|| stdout.lines().last())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let text = match tokio::fs::read_to_string(&tmp_txt).await {
+            Ok(content) => {
+                let _ = tokio::fs::remove_file(&tmp_txt).await;
+                content.lines().map(|l| l.trim()).collect::<Vec<_>>().join(" ").trim().to_string()
+            }
+            Err(_) => {
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(anyhow!("mlx_whisper failed: {}", stderr.trim()));
+                }
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            }
+        };
 
-        Ok(Some(line))
+        Ok(Some(text))
     }
 
     async fn translate_claude(

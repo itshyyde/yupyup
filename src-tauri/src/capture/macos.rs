@@ -125,6 +125,7 @@ impl CaptureBackend for MacOsCaptureBackend {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("Missing stdout pipe from yupyup-capture"))?;
+        let stderr = child.stderr.take();
 
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
@@ -174,8 +175,20 @@ impl CaptureBackend for MacOsCaptureBackend {
                                 }
                             }
                             Ok(None) => {
-                                // Helper exited
-                                let _ = child.wait().await;
+                                let status = child.wait().await;
+                                let mut err_msg = String::new();
+                                if let Some(mut se) = stderr {
+                                    use tokio::io::AsyncReadExt;
+                                    let _ = se.read_to_string(&mut err_msg).await;
+                                }
+                                let err_trim = err_msg.trim();
+                                if !err_trim.is_empty() {
+                                    let _ = tx.send(CaptureEvent::Error(format!(
+                                        "Capture helper exited ({:?}): {}",
+                                        status.ok().map(|s| s.to_string()).unwrap_or_default(),
+                                        err_trim
+                                    ))).await;
+                                }
                                 break;
                             }
                             Err(err) => {

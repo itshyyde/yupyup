@@ -27,6 +27,8 @@ fn compile_macos_capture_helper() {
             "-O",
             "-parse-as-library",
             "-framework",
+            "AppKit",
+            "-framework",
             "ScreenCaptureKit",
             "-framework",
             "Vision",

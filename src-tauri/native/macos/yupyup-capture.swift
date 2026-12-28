@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreGraphics
 import CoreImage
@@ -502,6 +503,10 @@ final class AudioCaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
 @main
 struct YupYupCaptureCLI {
     static func main() async {
+        // Initialize CoreGraphics / WindowServer connection required by ScreenCaptureKit on macOS 26+
+        _ = CGMainDisplayID()
+        _ = await MainActor.run { NSApplication.shared }
+
         let args = CommandLine.arguments
 
         if args.contains("--list") {
