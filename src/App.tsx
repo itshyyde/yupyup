@@ -16,6 +16,7 @@ const MAX_CAPTIONS = 30;
 
 const SOURCE_LANGS = [
   { code: "pt-BR", label: "PT-BR" },
+  { code: "en", label: "EN" },
   { code: "es", label: "ES" },
   { code: "fr", label: "FR" },
   { code: "de", label: "DE" },

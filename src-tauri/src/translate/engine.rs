@@ -173,6 +173,16 @@ impl ConfigurableTranslator {
             return Ok(build_caption(utterance, "openai".to_string(), String::new(), None));
         }
 
+        // Same-language caption mode (e.g. EN -> EN): skip chat translation
+        if cfg.source_lang == cfg.target_lang {
+            return Ok(build_caption(
+                utterance,
+                "openai:whisper (captions)".to_string(),
+                original,
+                None,
+            ));
+        }
+
         let src_name = language_display_name(&cfg.source_lang);
         let dst_name = language_display_name(&cfg.target_lang);
 
@@ -320,6 +330,16 @@ impl ConfigurableTranslator {
             return Ok(build_caption(utterance, "claude".to_string(), String::new(), None));
         }
 
+        // Same-language caption mode (e.g. EN -> EN): skip LLM translation for $0 cost & lowest latency
+        if cfg.source_lang == cfg.target_lang {
+            return Ok(build_caption(
+                utterance,
+                "local:mlx-whisper (captions)".to_string(),
+                original,
+                None,
+            ));
+        }
+
         // Step 2: Translate with Claude Haiku (slang-aware, ultra fast)
         let src_name = language_display_name(&cfg.source_lang);
         let dst_name = language_display_name(&cfg.target_lang);
@@ -383,7 +403,7 @@ impl ConfigurableTranslator {
         utterance: &Utterance,
         cfg: &AppSettings,
     ) -> Result<CaptionEvent> {
-        let task = if cfg.target_lang == "en" {
+        let task = if cfg.target_lang == "en" && cfg.source_lang != "en" {
             "translate"
         } else {
             "transcribe"
