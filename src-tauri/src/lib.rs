@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod capture;
+pub mod settings;
 pub mod speaker;
 pub mod translate;
 pub mod types;
@@ -8,13 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, State};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::audio::vad::{SpeechSegmenter, VadConfig};
 use crate::capture::{default_backend, CaptureBackend, CaptureEvent, CaptureHandle};
+use crate::settings::AppSettings;
 use crate::speaker::timeline::SpeakerTimeline;
-use crate::translate::passthrough::PassthroughBackend;
+use crate::translate::engine::ConfigurableTranslator;
 use crate::translate::TranslationBackend;
 use crate::types::{
     ActiveSpeaker, AudioLevelEvent, CaptionEvent, CaptureStatusEvent, SpeakerSpan,
@@ -30,6 +32,7 @@ struct RuntimeSession {
 
 pub struct AppState {
     backend: Arc<Box<dyn CaptureBackend>>,
+    settings: Arc<RwLock<AppSettings>>,
     translator: Arc<Box<dyn TranslationBackend>>,
     session: Arc<Mutex<RuntimeSession>>,
     next_utterance_id: Arc<AtomicU64>,
@@ -39,9 +42,14 @@ impl AppState {
     fn new() -> Self {
         let backend = default_backend();
         let platform = backend.platform_name().to_string();
+        let loaded_settings = Arc::new(RwLock::new(AppSettings::load()));
+        let translator: Box<dyn TranslationBackend> =
+            Box::new(ConfigurableTranslator::new(Arc::clone(&loaded_settings)));
+
         Self {
             backend: Arc::new(backend),
-            translator: Arc::new(Box::new(PassthroughBackend)),
+            settings: loaded_settings,
+            translator: Arc::new(translator),
             session: Arc::new(Mutex::new(RuntimeSession {
                 capture_handle: None,
                 pipeline_task: None,
@@ -66,6 +74,22 @@ fn emit_status(app: &AppHandle, status: &CaptureStatusEvent) {
 async fn get_status(state: State<'_, AppState>) -> Result<CaptureStatusEvent, String> {
     let guard = state.session.lock().await;
     Ok(guard.status.clone())
+}
+
+#[tauri::command]
+async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    Ok(state.settings.read().await.clone())
+}
+
+#[tauri::command]
+async fn save_settings(
+    state: State<'_, AppState>,
+    new_settings: AppSettings,
+) -> Result<AppSettings, String> {
+    new_settings.save().map_err(|e| e.to_string())?;
+    let mut guard = state.settings.write().await;
+    *guard = new_settings.clone();
+    Ok(new_settings)
 }
 
 #[tauri::command]
@@ -135,12 +159,17 @@ async fn start_capture(
 
     let app_clone = app.clone();
     let translator = Arc::clone(&state.translator);
+    let settings_arc = Arc::clone(&state.settings);
     let session_arc = Arc::clone(&state.session);
     let next_id = Arc::clone(&state.next_utterance_id);
     let backend_name = state.backend.platform_name().to_string();
 
     let pipeline_task = tokio::spawn(async move {
-        let mut vad = SpeechSegmenter::new(VadConfig::default());
+        let initial_thresh = settings_arc.read().await.vad_threshold;
+        let mut vad = SpeechSegmenter::new(VadConfig {
+            speech_threshold: initial_thresh,
+            ..Default::default()
+        });
         let mut timeline = SpeakerTimeline::new(30_000);
 
         while let Some(evt) = rx.recv().await {
@@ -210,14 +239,41 @@ async fn start_capture(
                             peak_rms: seg.peak_rms,
                             attribution,
                         };
-                        match translator.translate(&utterance).await {
-                            Ok(caption) => {
-                                let _ = app_clone.emit("yupyup://caption", caption);
+
+                        // Run translation asynchronously so incoming audio & green rings never stall
+                        let tr = Arc::clone(&translator);
+                        let app_emit = app_clone.clone();
+                        tokio::spawn(async move {
+                            match tr.translate(&utterance).await {
+                                Ok(caption) => {
+                                    if !caption.translated_text.trim().is_empty() {
+                                        let _ = app_emit.emit("yupyup://caption", caption);
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::error!("Translation backend error: {err}");
+                                    let _ = app_emit.emit(
+                                        "yupyup://caption",
+                                        CaptionEvent {
+                                            id: utterance.id,
+                                            ts_ms: utterance.end_ts_ms,
+                                            duration_ms: utterance
+                                                .end_ts_ms
+                                                .saturating_sub(utterance.start_ts_ms)
+                                                as u64,
+                                            speaker_label: utterance.attribution.display_label,
+                                            is_overlap: utterance.attribution.is_overlap,
+                                            spans: utterance.attribution.spans,
+                                            translated_text: format!("Translation error: {err}"),
+                                            original_text: None,
+                                            overlap_hint: None,
+                                            backend: "error".to_string(),
+                                            is_demo: false,
+                                        },
+                                    );
+                                }
                             }
-                            Err(err) => {
-                                tracing::error!("Translation backend error: {err}");
-                            }
-                        }
+                        });
                     }
                 }
             }
@@ -238,8 +294,6 @@ async fn start_capture(
     Ok(())
 }
 
-/// Interactive demo mode so you can preview the floating overlay, live green-ring badges,
-/// audio level meter, and overlapping-speaker timeline hints without being in a live call.
 #[tauri::command]
 async fn start_demo(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     stop_active_session(&app, &state).await;
@@ -321,7 +375,6 @@ async fn start_demo(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
                 },
             );
 
-            // Animate audio RMS while "speaking"
             for step in 0..10 {
                 let rms = 0.04 + ((step % 4) as f32) * 0.025;
                 let _ = app_clone.emit(
@@ -410,6 +463,8 @@ pub fn run() {
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             get_status,
+            get_settings,
+            save_settings,
             list_windows,
             start_capture,
             stop_capture,

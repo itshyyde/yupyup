@@ -73,15 +73,35 @@ func nowMs() -> Int64 {
     Int64(Date().timeIntervalSince1970 * 1000.0)
 }
 
-func isDiscordApp(bundleId: String, appName: String, title: String) -> Bool {
+/// Strict check for actual Discord desktop clients (ignores editors/browsers whose title just mentions "Discord").
+func isNativeDiscordClient(bundleId: String, appName: String) -> Bool {
     let b = bundleId.lowercased()
     let a = appName.lowercased()
+    return b.contains("hnc.discord")
+        || b.contains("discord")
+        || b.contains("firebird")
+        || b.contains("vesktop")
+        || b.contains("webcord")
+        || a == "discord"
+        || a == "discord canary"
+        || a == "discord ptb"
+        || a.contains("firebird")
+        || a == "vesktop"
+        || a == "webcord"
+}
+
+/// Broader check for browser tabs running Discord Web.
+func isDiscordBrowserTab(bundleId: String, title: String) -> Bool {
+    let b = bundleId.lowercased()
     let t = title.lowercased()
-    return b.contains("discord")
-        || a.contains("discord")
-        || a.contains("vesktop")
-        || a.contains("webcord")
-        || t.contains("discord")
+    let isBrowser = b.contains("chrome")
+        || b.contains("safari")
+        || b.contains("firefox")
+        || b.contains("arc")
+        || b.contains("brave")
+        || b.contains("edge")
+        || b.contains("opera")
+    return isBrowser && t.contains("discord")
 }
 
 // MARK: - Green Ring Detector + Cached Vision OCR
@@ -95,7 +115,6 @@ struct GreenCluster {
 
     var width: Int { maxX - minX + 1 }
     var height: Int { maxY - minY + 1 }
-    var area: Int { max(1, width * height) }
 }
 
 final class GreenRingTracker {
@@ -110,17 +129,17 @@ final class GreenRingTracker {
     private var lastSpeakers: [ActiveSpeaker] = []
     private var lastEmitTime: TimeInterval = 0
 
-    /// Returns true if BGRA pixel matches Discord's speaking-ring green (#23a55a / #2dc770 / #3ba55d).
+    /// Matches Discord's speaking-ring green (#23a55a / #2dc770 / #3ba55d / #43b581).
     @inline(__always)
     private func isDiscordGreen(r: UInt8, g: UInt8, b: UInt8) -> Bool {
         let ri = Int(r)
         let gi = Int(g)
         let bi = Int(b)
-        return gi >= 120
-            && ri <= 115
-            && bi <= 145
-            && (gi - ri) >= 48
-            && (gi - bi) >= 24
+        return gi >= 115
+            && ri <= 120
+            && bi <= 150
+            && (gi - ri) >= 42
+            && (gi - bi) >= 20
     }
 
     func processFrame(pixelBuffer: CVPixelBuffer) -> [ActiveSpeaker]? {
@@ -171,7 +190,6 @@ final class GreenRingTracker {
             return nil
         }
 
-        // Connected components on the downsampled grid (8-neighbor with 2-cell bridge for crisp rings)
         var visited = [Bool](repeating: false, count: gridW * gridH)
         var clusters: [GreenCluster] = []
         var stack: [(Int, Int)] = []
@@ -215,16 +233,15 @@ final class GreenRingTracker {
                     }
                 }
 
-                // Filter to realistic Discord speaking rings (sidebar avatar ring or voice grid border)
                 let sampledArea = max(1, (c.width / strideStep + 1) * (c.height / strideStep + 1))
                 let fillRatio = Float(c.greenCount) / Float(sampledArea)
-                let isSidebarRing = c.width >= 16 && c.width <= 72
-                    && c.height >= 16 && c.height <= 72
-                    && c.greenCount >= 5
-                    && fillRatio <= 0.65
+                let isSidebarRing = c.width >= 16 && c.width <= 84
+                    && c.height >= 16 && c.height <= 84
+                    && c.greenCount >= 4
+                    && fillRatio <= 0.70
                 let isGridTileBorder = c.width >= 100 && c.height >= 70
-                    && c.greenCount >= 20
-                    && fillRatio <= 0.30
+                    && c.greenCount >= 18
+                    && fillRatio <= 0.35
 
                 if isSidebarRing || isGridTileBorder {
                     clusters.append(c)
@@ -232,12 +249,11 @@ final class GreenRingTracker {
             }
         }
 
-        // Build active speaker list (using cached Vision OCR when needed)
         var active: [ActiveSpeaker] = []
         var cgImageCache: CGImage?
 
         for (index, c) in clusters.prefix(6).enumerated() {
-            let isSidebar = c.width <= 72 && c.height <= 72
+            let isSidebar = c.width <= 84 && c.height <= 84
             let layout = isSidebar ? "sidebar" : "tile"
             let normX = Float(c.minX) / Float(width)
             let normY = Float(c.minY) / Float(height)
@@ -250,7 +266,6 @@ final class GreenRingTracker {
                 name = cached.name
                 confidence = cached.confidence
             } else {
-                // Lazily render CGImage only when we need OCR
                 if cgImageCache == nil {
                     let ciImg = CIImage(cvPixelBuffer: pixelBuffer)
                     cgImageCache = ciContext.createCGImage(
@@ -261,18 +276,16 @@ final class GreenRingTracker {
 
                 let cropRect: CGRect
                 if isSidebar {
-                    // Username sits right next to the avatar ring
                     let rx = min(width - 1, c.maxX + 4)
                     let ry = max(0, c.minY - 6)
-                    let rw = min(width - rx, 220)
-                    let rh = min(height - ry, c.height + 12)
+                    let rw = min(width - rx, 240)
+                    let rh = min(height - ry, c.height + 14)
                     cropRect = CGRect(x: rx, y: ry, width: rw, height: rh)
                 } else {
-                    // Username pill sits near the bottom-left of a voice grid tile
                     let rx = max(0, c.minX + 6)
-                    let ry = max(0, c.maxY - 46)
-                    let rw = min(width - rx, min(c.width - 12, 240))
-                    let rh = min(height - ry, 44)
+                    let ry = max(0, c.maxY - 48)
+                    let rw = min(width - rx, min(c.width - 12, 260))
+                    let rh = min(height - ry, 46)
                     cropRect = CGRect(x: rx, y: ry, width: rw, height: rh)
                 }
 
@@ -344,10 +357,34 @@ final class GreenRingTracker {
     }
 }
 
-// MARK: - SCStream Output Handler
+// MARK: - SCStream Output Handlers
 
-final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
+final class VideoCaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
     private let ringTracker = GreenRingTracker()
+
+    func stream(
+        _ stream: SCStream,
+        didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+        of type: SCStreamOutputType
+    ) {
+        guard sampleBuffer.isValid, type == .screen else { return }
+        if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            if let speakers = ringTracker.processFrame(pixelBuffer: pixelBuffer) {
+                emitJSON(SpeakersEvent(
+                    type: "speakers",
+                    ts_ms: nowMs(),
+                    active: speakers
+                ))
+            }
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        emitJSON(ErrorEvent(type: "error", message: "Video stream stopped: \(error.localizedDescription)"))
+    }
+}
+
+final class AudioCaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
     private let sampleRate: Int = 16000
 
     func stream(
@@ -355,28 +392,12 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
         didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
         of type: SCStreamOutputType
     ) {
-        guard sampleBuffer.isValid else { return }
-
-        switch type {
-        case .audio:
-            handleAudio(sampleBuffer)
-        case .screen:
-            if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
-                if let speakers = ringTracker.processFrame(pixelBuffer: pixelBuffer) {
-                    emitJSON(SpeakersEvent(
-                        type: "speakers",
-                        ts_ms: nowMs(),
-                        active: speakers
-                    ))
-                }
-            }
-        default:
-            break
-        }
+        guard sampleBuffer.isValid, type == .audio else { return }
+        handleAudio(sampleBuffer)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        emitJSON(ErrorEvent(type: "error", message: "Stream stopped: \(error.localizedDescription)"))
+        emitJSON(ErrorEvent(type: "error", message: "Audio stream stopped: \(error.localizedDescription)"))
     }
 
     private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
@@ -442,7 +463,6 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
         } else {
-            // 16-bit integer fallback
             if let data = abl.first?.mData {
                 let samples = data.assumingMemoryBound(to: Int16.self)
                 let total = Int(abl[0].mDataByteSize) / MemoryLayout<Int16>.size
@@ -457,7 +477,6 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
 
-        // Compute RMS & encode as little-endian PCM16
         var sumSq: Float = 0
         var pcm16 = Data(capacity: numFrames * 2)
         for sample in mono {
@@ -506,15 +525,16 @@ struct YupYupCaptureCLI {
             )
             let targets: [TargetWindow] = content.windows.compactMap { w in
                 guard let app = w.owningApplication,
-                      w.frame.width >= 200,
-                      w.frame.height >= 150
+                      w.frame.width >= 250,
+                      w.frame.height >= 180
                 else {
                     return nil
                 }
                 let title = w.title ?? ""
                 let appName = app.applicationName
                 let bundleId = app.bundleIdentifier
-                let discord = isDiscordApp(bundleId: bundleId, appName: appName, title: title)
+                let isNative = isNativeDiscordClient(bundleId: bundleId, appName: appName)
+                let isTab = isDiscordBrowserTab(bundleId: bundleId, title: title)
                 return TargetWindow(
                     id: w.windowID,
                     app_name: appName,
@@ -522,12 +542,15 @@ struct YupYupCaptureCLI {
                     title: title.isEmpty ? appName : title,
                     width: Int(w.frame.width),
                     height: Int(w.frame.height),
-                    is_discord: discord
+                    is_discord: isNative || isTab
                 )
             }
             .sorted { a, b in
+                let aNative = isNativeDiscordClient(bundleId: a.bundle_id, appName: a.app_name)
+                let bNative = isNativeDiscordClient(bundleId: b.bundle_id, appName: b.app_name)
+                if aNative != bNative { return aNative }
                 if a.is_discord != b.is_discord { return a.is_discord }
-                return a.app_name.localizedCaseInsensitiveCompare(b.app_name) == .orderedAscending
+                return (a.width * a.height) > (b.width * b.height)
             }
 
             emitJSON(targets)
@@ -551,15 +574,26 @@ struct YupYupCaptureCLI {
             if let wid = windowId {
                 targetWindow = content.windows.first(where: { $0.windowID == wid })
             } else {
-                // Auto-pick Discord window (largest Discord window first)
-                targetWindow = content.windows
+                // 1. Prefer native Discord desktop client (largest window)
+                let nativeDiscord = content.windows
                     .filter { w in
                         guard let app = w.owningApplication else { return false }
-                        return isDiscordApp(
+                        return isNativeDiscordClient(
                             bundleId: app.bundleIdentifier,
-                            appName: app.applicationName,
+                            appName: app.applicationName
+                        ) && w.frame.width >= 250 && w.frame.height >= 180
+                    }
+                    .sorted { ($0.frame.width * $0.frame.height) > ($1.frame.width * $1.frame.height) }
+                    .first
+
+                // 2. Fallback to browser tab with "Discord" in title
+                targetWindow = nativeDiscord ?? content.windows
+                    .filter { w in
+                        guard let app = w.owningApplication else { return false }
+                        return isDiscordBrowserTab(
+                            bundleId: app.bundleIdentifier,
                             title: w.title ?? ""
-                        ) && w.frame.width >= 200 && w.frame.height >= 150
+                        ) && w.frame.width >= 250 && w.frame.height >= 180
                     }
                     .sorted { ($0.frame.width * $0.frame.height) > ($1.frame.width * $1.frame.height) }
                     .first
@@ -568,31 +602,72 @@ struct YupYupCaptureCLI {
             guard let window = targetWindow else {
                 emitJSON(ErrorEvent(
                     type: "error",
-                    message: "No Discord window found. Open Discord (or choose a target window) and try again."
+                    message: "No Discord window found. Open Discord (or click Window to pick one) and try again."
                 ))
                 exit(2)
             }
 
-            let filter = SCContentFilter(desktopIndependentWindow: window)
-            let config = SCStreamConfiguration()
-            config.capturesAudio = true
-            config.excludesCurrentProcessAudio = true
-            config.sampleRate = 16000
-            config.channelCount = 1
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 10) // 10 fps (100 ms)
-            config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.showsCursor = false
-            config.width = min(Int(window.frame.width), 1440)
-            config.height = min(Int(window.frame.height), 900)
+            // Stream 1: Window-isolated video (10 fps) for green-ring detection & OCR
+            let videoFilter = SCContentFilter(desktopIndependentWindow: window)
+            let videoConfig = SCStreamConfiguration()
+            videoConfig.capturesAudio = false
+            videoConfig.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+            videoConfig.pixelFormat = kCVPixelFormatType_32BGRA
+            videoConfig.showsCursor = false
+            videoConfig.width = min(Int(window.frame.width), 1440)
+            videoConfig.height = min(Int(window.frame.height), 900)
 
-            let delegate = CaptureDelegate()
-            let stream = SCStream(filter: filter, configuration: config, delegate: delegate)
-            let audioQueue = DispatchQueue(label: "com.yupyup.capture.audio", qos: .userInteractive)
+            let videoDelegate = VideoCaptureDelegate()
+            let videoStream = SCStream(filter: videoFilter, configuration: videoConfig, delegate: videoDelegate)
             let videoQueue = DispatchQueue(label: "com.yupyup.capture.video", qos: .userInitiated)
+            try videoStream.addStreamOutput(videoDelegate, type: .screen, sampleHandlerQueue: videoQueue)
 
-            try stream.addStreamOutput(delegate, type: .audio, sampleHandlerQueue: audioQueue)
-            try stream.addStreamOutput(delegate, type: .screen, sampleHandlerQueue: videoQueue)
-            try await stream.startCapture()
+            // Stream 2: App-wide audio capture (captures Discord AND all Discord Helper Electron processes!)
+            let audioDelegate = AudioCaptureDelegate()
+            let audioQueue = DispatchQueue(label: "com.yupyup.capture.audio", qos: .userInteractive)
+            let audioStream: SCStream
+
+            if let display = content.displays.first, let owningApp = window.owningApplication {
+                let targetBundlePrefix = owningApp.bundleIdentifier.lowercased()
+                let matchingApps = content.applications.filter { app in
+                    let b = app.bundleIdentifier.lowercased()
+                    let n = app.applicationName.lowercased()
+                    if isNativeDiscordClient(bundleId: targetBundlePrefix, appName: owningApp.applicationName) {
+                        return b.contains("discord") || n.contains("discord") || b.contains("vesktop") || b.contains("webcord")
+                    }
+                    return b == targetBundlePrefix || b.hasPrefix(targetBundlePrefix + ".")
+                }
+                let appsToCapture = matchingApps.isEmpty ? [owningApp] : matchingApps
+                let audioFilter = SCContentFilter(
+                    display: display,
+                    including: appsToCapture,
+                    exceptingWindows: []
+                )
+                let audioConfig = SCStreamConfiguration()
+                audioConfig.capturesAudio = true
+                audioConfig.excludesCurrentProcessAudio = true
+                audioConfig.sampleRate = 16000
+                audioConfig.channelCount = 1
+                // Minimal video overhead on the audio-only stream
+                audioConfig.width = 64
+                audioConfig.height = 64
+                audioConfig.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+
+                audioStream = SCStream(filter: audioFilter, configuration: audioConfig, delegate: audioDelegate)
+                try audioStream.addStreamOutput(audioDelegate, type: .audio, sampleHandlerQueue: audioQueue)
+            } else {
+                // Fallback: single-window audio
+                let fallbackConfig = SCStreamConfiguration()
+                fallbackConfig.capturesAudio = true
+                fallbackConfig.excludesCurrentProcessAudio = true
+                fallbackConfig.sampleRate = 16000
+                fallbackConfig.channelCount = 1
+                audioStream = SCStream(filter: videoFilter, configuration: fallbackConfig, delegate: audioDelegate)
+                try audioStream.addStreamOutput(audioDelegate, type: .audio, sampleHandlerQueue: audioQueue)
+            }
+
+            try await videoStream.startCapture()
+            try await audioStream.startCapture()
 
             let label = window.title?.isEmpty == false
                 ? window.title!
@@ -601,11 +676,10 @@ struct YupYupCaptureCLI {
             emitJSON(StatusEvent(
                 type: "status",
                 state: "capturing",
-                message: "Capturing per-app audio & green rings from \(label)",
+                message: "Capturing audio & green rings from \(label)",
                 target_title: label
             ))
 
-            // Keep alive until terminated by parent Rust process
             try await Task.sleep(nanoseconds: UInt64.max)
         } catch {
             emitJSON(ErrorEvent(

@@ -53,3 +53,13 @@ export interface CaptureStatusEvent {
   target_title: string | null;
   backend: string;
 }
+
+export interface AppSettings {
+  source_lang: string;
+  target_lang: string;
+  provider: "gemini" | "openai" | "local_whisper" | "monitor" | string;
+  gemini_api_key: string;
+  gemini_model: string;
+  openai_api_key: string;
+  vad_threshold: number;
+}
